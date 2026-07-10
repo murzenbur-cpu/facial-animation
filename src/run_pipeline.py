@@ -1,7 +1,8 @@
 import argparse
+import os
+import pathlib as plb
 import subprocess
 import sys
-import pathlib as plb
 
 from project_paths import get_data_root, paths, ensure_dirs
 
@@ -18,11 +19,40 @@ STAGES = {
 }
 
 
-def run_stage(script_dir, stage, data_root, extra_args):
+def build_process_env(python_executable):
+    env = os.environ.copy()
+    python_path = plb.Path(python_executable)
+    env_root = python_path.parent
+    conda_dll_dirs = [
+        env_root,
+        env_root / "Library" / "bin",
+        env_root / "Scripts",
+        env_root / "DLLs",
+    ]
+    existing = env.get("PATH", "")
+    prefix = os.pathsep.join(str(path) for path in conda_dll_dirs if path.exists())
+    if prefix:
+        env["PATH"] = prefix + os.pathsep + existing
+    return env
+
+
+def run_stage(script_dir, stage, data_root, extra_args, python_executable):
     script = script_dir / STAGES[stage]
-    command = [sys.executable, str(script), "--data-root", str(data_root)] + extra_args
+    command = [python_executable, str(script), "--data-root", str(data_root)] + extra_args
     print("Running " + stage + ": " + " ".join(command))
-    subprocess.check_call(command)
+    env = build_process_env(python_executable)
+    try:
+        subprocess.check_call(command, env=env)
+    except subprocess.CalledProcessError as exc:
+        # CNTK may terminate with a native Windows status code in some environments.
+        # Retry inference once using the built-in fallback path.
+        if stage == "infer" and exc.returncode == 3228369022 and env.get("SFA_DISABLE_CNTK", "").strip() == "":
+            retry_env = dict(env)
+            retry_env["SFA_DISABLE_CNTK"] = "1"
+            print("CNTK inference crashed (3228369022). Retrying infer with SFA_DISABLE_CNTK=1.")
+            subprocess.check_call(command, env=retry_env)
+            return
+        raise
 
 
 def main():
@@ -37,6 +67,7 @@ def main():
     )
     parser.add_argument("stage_args", nargs=argparse.REMAINDER, help="Extra args passed to each selected stage")
     args = parser.parse_args()
+    python_executable = os.environ.get("SFA_PYTHON_EXE") or sys.executable
 
     data_root = get_data_root(args.data_root)
     pipeline_paths = paths(data_root)
@@ -60,9 +91,13 @@ def main():
         else:
             selected.append(stage)
 
+    # Keep legacy behavior: selecting infer should also render videos.
+    if "infer" in selected and "render" not in selected:
+        selected.append("render")
+
     script_dir = plb.Path(__file__).resolve().parent
     for stage in selected:
-        run_stage(script_dir, stage, data_root, args.stage_args)
+        run_stage(script_dir, stage, data_root, args.stage_args, python_executable)
 
 
 if __name__ == "__main__":

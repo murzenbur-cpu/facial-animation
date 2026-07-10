@@ -302,3 +302,5 @@ Then open:
 ```text
 data\outputs\rendered_videos_3d\default\Recording 2026-04-26 151734.mp4
 ```
+#   f a c i a l - a n i m a t i o n  
+ 

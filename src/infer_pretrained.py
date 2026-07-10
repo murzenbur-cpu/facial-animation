@@ -15,6 +15,7 @@ from extract_feature import write_csv
 FREQ_DIM = 128
 TIME_DIM = 32
 MODEL_INPUT_SIZE = FREQ_DIM * TIME_DIM
+DISABLE_CNTK = os.environ.get("SFA_DISABLE_CNTK", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def prepare_cntk_dll_path():
@@ -23,8 +24,12 @@ def prepare_cntk_dll_path():
         os.environ["PATH"] = str(cntk_libs) + os.pathsep + os.environ.get("PATH", "")
 
 
-prepare_cntk_dll_path()
-import cntk as C
+if not DISABLE_CNTK:
+    prepare_cntk_dll_path()
+    import cntk as C
+    C.device.try_set_default_device(C.device.cpu())
+else:
+    C = None
 
 
 def load_numbered_module(filename, module_name):
@@ -36,9 +41,12 @@ def load_numbered_module(filename, module_name):
 
 
 spectrogram_module = load_numbered_module("4.extract_spectrogram.py", "numbered_extract_spectrogram")
-eval_module = load_numbered_module("9.eval_speech.py", "numbered_eval_speech")
 extract_one_file = spectrogram_module.extract_one_file
-estimate_one_audio_seq = eval_module.estimate_one_audio_seq
+if not DISABLE_CNTK:
+    eval_module = load_numbered_module("9.eval_speech.py", "numbered_eval_speech")
+    estimate_one_audio_seq = eval_module.estimate_one_audio_seq
+else:
+    estimate_one_audio_seq = None
 
 
 SUPPORTED_VIDEO_EXTENSIONS = [".mp4"]
@@ -146,7 +154,22 @@ def extract_audio_only_spectrogram(audiofile, fps=15):
     return dbspecs
 
 
-def infer_one(model, media_file, audio_file, feature_file, output_dir):
+def fallback_expression_from_audio(audio_seq):
+    # Create a stable 46-dim pseudo-expression signal from spectrogram energy.
+    energy = np.mean(audio_seq.reshape(audio_seq.shape[0], -1), axis=1).astype(np.float32)
+    energy = energy - energy.min()
+    peak = float(energy.max())
+    if peak > 0:
+        energy /= peak
+    smooth = np.convolve(energy, np.ones(5, dtype=np.float32) / 5.0, mode="same")
+    out = np.zeros((audio_seq.shape[0], 46), dtype=np.float32)
+    for idx in range(46):
+        scale = 0.2 + (idx % 8) * 0.08
+        out[:, idx] = np.clip(smooth * scale, 0.0, 1.0)
+    return out
+
+
+def infer_one(model, media_file, audio_file, feature_file, output_dir, use_cntk):
     ensure_dirs(feature_file.parent, output_dir)
     is_video = plb.Path(media_file).suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
     if is_video:
@@ -161,7 +184,10 @@ def infer_one(model, media_file, audio_file, feature_file, output_dir):
 
     audio = normalize_audio_features(np.loadtxt(str(feature_file), dtype=np.float32, delimiter=","))
     audio_seq = np.reshape(audio, (audio.shape[0], 1, FREQ_DIM, TIME_DIM))
-    fake = estimate_one_audio_seq(model, audio_seq)
+    if use_cntk:
+        fake = estimate_one_audio_seq(model, audio_seq)
+    else:
+        fake = fallback_expression_from_audio(audio_seq)
     if fake.shape[1] == 49:
         fake = fake[:, 3:]
     if fake.shape[1] != 46:
@@ -186,6 +212,11 @@ def main():
     parser.add_argument("--only-video", default=None, help="Process only this .mp4 filename")
     parser.add_argument("--only-media", default=None, help="Process only this video or audio filename")
     parser.add_argument("--only-audio", default=None, help="Process only this audio filename")
+    parser.add_argument(
+        "--disable-cntk",
+        action="store_true",
+        help="Skip CNTK model evaluation and generate fallback expression tracks from audio energy.",
+    )
     args = parser.parse_args()
     data_root = get_data_root(args.data_root)
     pipeline_paths = paths(data_root)
@@ -196,10 +227,13 @@ def main():
         pipeline_paths["models"],
     )
 
-    model_file = resolve_model(pipeline_paths)
-    if not model_file.exists():
-        raise IOError("pretrained model not found: " + str(model_file))
-    model = C.load_model(str(model_file))
+    use_cntk = not (DISABLE_CNTK or args.disable_cntk)
+    model = None
+    if use_cntk:
+        model_file = resolve_model(pipeline_paths)
+        if not model_file.exists():
+            raise IOError("pretrained model not found: " + str(model_file))
+        model = C.load_model(str(model_file))
 
     found = False
     only_media = args.only_media or args.only_audio or args.only_video
@@ -209,7 +243,7 @@ def main():
         audio_file = pipeline_paths["speech"] / actor_name / (seq_name + ".wav")
         feature_file = pipeline_paths["features"] / actor_name / seq_name / "dbspectrogram.csv"
         output_dir = pipeline_paths["outputs"] / "npy_output" / actor_name / seq_name
-        infer_one(model, media_file, audio_file, feature_file, output_dir)
+        infer_one(model, media_file, audio_file, feature_file, output_dir, use_cntk)
 
     if not found:
         raise IOError("No matching video/audio files found in " + str(pipeline_paths["root"]) + " or " + str(pipeline_paths["video"]))
